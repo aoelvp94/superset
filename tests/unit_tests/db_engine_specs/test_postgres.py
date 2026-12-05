@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any, Optional
 from unittest.mock import MagicMock
 
@@ -1206,3 +1206,82 @@ def test_arrow_type_name_without_psycopg2(mocker: MockerFixture) -> None:
     mocker.patch.object(spec, "get_datatype", side_effect=ImportError)
     field = pa.field("v", pa.int32(), metadata={b"POSTGRESQL:type": b"int4"})
     assert spec.get_datatype_from_arrow_field(field) == "INT4"
+
+
+@pytest.mark.parametrize(
+    "arrow_type,raw,expected",
+    [
+        (
+            "timestamp",
+            [-(2**63) + 946_684_800_000_000 - 1, -(2**63) + 946_684_800_000_000],
+            [datetime.max, datetime.min],
+        ),
+        ("date", [-(2**31) + 10_956, -(2**31) + 10_957], [date.max, date.min]),
+    ],
+)
+def test_arrow_infinity_becomes_the_psycopg2_bounds(
+    arrow_type: str, raw: list[int], expected: list[Any]
+) -> None:
+    import pyarrow as pa
+
+    if arrow_type == "timestamp":
+        field, storage = pa.field("v", pa.timestamp("us")), pa.int64()
+        regular: date = datetime(2024, 1, 1)
+    else:
+        field, storage = pa.field("v", pa.date32()), pa.int32()
+        regular = date(2024, 1, 1)
+    values = pa.array(raw, storage).cast(field.type)
+    column = pa.chunked_array([values, pa.array([regular, None], field.type)])
+    result = spec.normalize_arrow_column(field, column)
+    assert result.type == field.type
+    assert result.to_pylist() == [*expected, regular, None]
+
+
+def test_arrow_finite_timestamps_are_left_alone() -> None:
+    import pyarrow as pa
+
+    field = pa.field("v", pa.timestamp("us", tz="UTC"))
+    column = pa.chunked_array([pa.array([datetime(2024, 1, 1), None], field.type)])
+    assert spec.normalize_arrow_column(field, column) is None
+
+
+def _opaque_binary(type_name: str, values: list[bytes | None]) -> tuple[Any, Any]:
+    import pyarrow as pa
+
+    arrow_type = pa.opaque(pa.binary(), type_name, "PostgreSQL")
+    storage = pa.array(values, pa.binary())
+    column = pa.chunked_array([pa.ExtensionArray.from_storage(arrow_type, storage)])
+    return pa.field("v", arrow_type), column
+
+
+@pytest.mark.parametrize(
+    "type_name,value", [("mood", b"ok"), ("xml", "<a>ñ</a>".encode())]
+)
+def test_arrow_text_like_opaque_becomes_string(type_name: str, value: bytes) -> None:
+    field, column = _opaque_binary(type_name, [value, None])
+    result = spec.normalize_arrow_column(field, column)
+    assert result.to_pylist() == [value.decode(), None]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        b"\x02 \x00\x04\xc0\xa8\x00\x01",  # inet 192.168.0.1
+        b"\x00\x00\x04\xeb",  # regclass oid
+        b"\xff\xfe",  # not UTF-8
+    ],
+)
+def test_arrow_binary_opaque_stays_binary(value: bytes) -> None:
+    field, column = _opaque_binary("inet", [b"ok", value])
+    assert spec.normalize_arrow_column(field, column) is None
+
+
+def test_arrow_money_becomes_decimal() -> None:
+    from decimal import Decimal
+
+    import pyarrow as pa
+
+    field = pa.field("v", pa.int64(), metadata={"POSTGRESQL:type": "money"})
+    column = pa.chunked_array([pa.array([150, -5, None], pa.int64())])
+    result = spec.normalize_arrow_column(field, column)
+    assert result.to_pylist() == [Decimal("1.50"), Decimal("-0.05"), None]

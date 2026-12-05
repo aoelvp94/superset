@@ -233,6 +233,102 @@ def _arrow_interval_column_to_milliseconds(field: Any, column: Any) -> Any:
     return pa.array(values, type=pa.float64())
 
 
+# ADBC moves PostgreSQL's +/-infinity sentinels (INT64_MAX/MIN microseconds,
+# INT32_MAX/MIN days since 2000) to the 1970 epoch with wrapping arithmetic.
+# Each entry maps those wrapped values to the datetime/date bounds psycopg2
+# returns for infinity: (+infinity, -infinity, max, min).
+_TIMESTAMP_INFINITY = (
+    -(2**63) + 946_684_800_000_000 - 1,
+    -(2**63) + 946_684_800_000_000,
+    253_402_300_799_999_999,
+    -62_135_596_800_000_000,
+)
+_DATE_INFINITY = (-(2**31) + 10_956, -(2**31) + 10_957, 2_932_896, -719_162)
+
+# Bytes that no text value contains but most binary wire formats do.
+_CONTROL_CHARACTERS = r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]"
+
+
+def _arrow_postgres_type_name(field: Any) -> str | None:
+    metadata = getattr(field, "metadata", None) or {}
+    typname = metadata.get(b"POSTGRESQL:type")
+    if isinstance(typname, bytes):
+        return typname.decode()
+    return typname
+
+
+def _arrow_infinity_to_bounds(field: Any, column: Any) -> Any:
+    """
+    Replace ADBC's wrapped infinity values in timestamp and date columns with
+    psycopg2's bounds, or return None when the column has none.
+    """
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    arrow_type = field.type
+    if pa.types.is_timestamp(arrow_type) and arrow_type.unit == "us":
+        storage_type, sentinels = pa.int64(), _TIMESTAMP_INFINITY
+    elif pa.types.is_date32(arrow_type):
+        storage_type, sentinels = pa.int32(), _DATE_INFINITY
+    else:
+        return None
+    positive, negative, upper, lower = (
+        pa.scalar(value, storage_type) for value in sentinels
+    )
+    values = column.cast(storage_type)
+    is_positive = pc.equal(values, positive)
+    is_negative = pc.equal(values, negative)
+    if not pc.any(pc.or_(is_positive, is_negative)).as_py():
+        return None
+    values = pc.if_else(is_positive, upper, pc.if_else(is_negative, lower, values))
+    return values.cast(arrow_type)
+
+
+def _arrow_opaque_text_to_string(field: Any, column: Any) -> Any:
+    """
+    Decode an opaque PostgreSQL column whose binary wire format is its text,
+    such as an enum or xml, or return None when any value looks binary.
+    """
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    arrow_type = field.type
+    if (
+        getattr(arrow_type, "extension_name", "") != "arrow.opaque"
+        or getattr(arrow_type, "vendor_name", "") != "PostgreSQL"
+        or not pa.types.is_binary(arrow_type.storage_type)
+    ):
+        return None
+    storage = pa.chunked_array(
+        [chunk.storage for chunk in column.chunks], type=arrow_type.storage_type
+    )
+    try:
+        text = storage.cast(pa.string())
+    except pa.ArrowInvalid:
+        return None
+    if pc.any(pc.match_substring_regex(text, _CONTROL_CHARACTERS)).as_py():
+        return None
+    return text
+
+
+def _arrow_money_to_decimal(field: Any, column: Any) -> Any:
+    """
+    ADBC returns MONEY as int64 in the currency's minor unit. Read it as a
+    decimal with two fraction digits, the ``lc_monetary`` default.
+    """
+    import pyarrow as pa
+
+    if _arrow_postgres_type_name(field) != "money" or not pa.types.is_int64(field.type):
+        return None
+    return pa.chunked_array(
+        [
+            chunk.cast(pa.decimal128(19, 0)).view(pa.decimal128(19, 2))
+            for chunk in column.chunks
+        ],
+        type=pa.decimal128(19, 2),
+    )
+
+
 def _quote_identifier(name: str) -> str:
     """
     Quote a Postgres identifier, so it's read exactly as written.
@@ -1280,21 +1376,27 @@ WHERE datistemplate = false;
     @classmethod
     def normalize_arrow_column(cls, field: Any, column: Any) -> Any:
         """
-        Match the INTERVAL mutator ``fetch_data`` applies: float64 milliseconds,
-        or None when this column is not an interval.
+        Bring ADBC PostgreSQL columns in line with psycopg2: INTERVAL as the
+        float64 milliseconds ``fetch_data`` produces, infinite timestamps and
+        dates as their bounds, text-like opaque types (enum, xml) as strings
+        and MONEY as a decimal. Returns None for any other column.
         """
         if _arrow_field_is_postgres_interval(field):
             return _arrow_interval_column_to_milliseconds(field, column)
+        for convert in (
+            _arrow_infinity_to_bounds,
+            _arrow_opaque_text_to_string,
+            _arrow_money_to_decimal,
+        ):
+            if (converted := convert(field, column)) is not None:
+                return converted
         return None
 
     @classmethod
     def get_datatype_from_arrow_field(cls, field: Any) -> str | None:
-        metadata = getattr(field, "metadata", None) or {}
-        typname = metadata.get(b"POSTGRESQL:type")
+        typname = _arrow_postgres_type_name(field)
         if typname is None:
             return None
-        if isinstance(typname, bytes):
-            typname = typname.decode("utf-8")
         oid = cls._ADBC_TYPNAME_OIDS.get(typname)
         if oid is None:
             return None
